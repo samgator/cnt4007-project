@@ -302,8 +302,35 @@ class PeerProcess:
             if self.stop_event.is_set():
                 break
 
-            # TODO: Select 1 random choked but interested neighbor
-            # TODO: Unchoke the selected optimistic neighbor
+            candidates = [
+                p
+                for p in self.connected_peers
+                if self.am_choking.get(p, True) and self.peer_interested.get(p, False)
+            ]
+            if not candidates:
+                continue
+
+            new_opt = random.choice(candidates)
+            old_opt = self.current_optimistic
+            self.current_optimistic = new_opt
+
+            self.logger.log_change_optimistic_unchoked(new_opt)
+
+            # Unchoke newly selected optimistic neighbor
+            if self.am_choking.get(new_opt, True):
+                self.am_choking[new_opt] = False
+                await self._send_msg(new_opt, make_unchoke())
+
+            # Choke old optimistic neighbor if it is no longer optimistic and not preferred
+            if (
+                old_opt is not None
+                and old_opt != new_opt
+                and old_opt not in self.current_preferred
+                and old_opt in self.connected_peers
+            ):
+                if not self.am_choking.get(old_opt, True):
+                    self.am_choking[old_opt] = True
+                    await self._send_msg(old_opt, make_choke())
 
     def _check_network_termination(self) -> None:
         """Checks if all peers in the network possess 100% of the pieces."""

@@ -121,6 +121,10 @@ class PeerLogger:
         pref_str = ", ".join(str(pid) for pid in preferred_ids)
         self._write_entry(f"Peer {self.peer_id} has the preferred neighbors {pref_str}.")
 
+    def log_change_optimistic_unchoked(self, opt_id: int) -> None:
+        """Optimistic unchoke change: [Time]: Peer [peer_ID] has the optimistically unchoked neighbor [optimistically unchoked neighbor ID]."""
+        self._write_entry(f"Peer {self.peer_id} has the optimistically unchoked neighbor {opt_id}.")
+
     def close(self) -> None:
         """Flushes and closes the underlying log file and any mirror file handle."""
         with self._lock:
