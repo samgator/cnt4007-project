@@ -86,6 +86,28 @@ class PeerLogger:
                     except Exception:
                         self._mirror_handle = None
 
+    @staticmethod
+    def _timestamp() -> str:
+        """Returns standard timestamp string containing date, hour, minute, second."""
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _write_entry(self, message: str, print_to_stdout: bool = True) -> None:
+        """Writes a formatted entry with timestamp and immediately flushes to disk."""
+        entry = f"{self._timestamp()}: {message}\n"
+        with self._lock:
+            self._file.write(entry)
+            self._file.flush()
+            if self._mirror_handle:
+                try:
+                    self._mirror_handle.write(entry)
+                    self._mirror_handle.flush()
+                except Exception:
+                    pass
+
+        # Print to stdout according to verbosity preferences
+        if self.to_stdout and print_to_stdout:
+            print(f"[{self.peer_id}] {entry.strip()}", flush=True)
+
     def log_connection_made(self, target_peer_id: int) -> None:
         """Connection initiated: [Time]: Peer [peer_ID 1] makes a connection to Peer [peer_ID 2]."""
         self._write_entry(f"Peer {self.peer_id} makes a connection to Peer {target_peer_id}.")
@@ -94,4 +116,24 @@ class PeerLogger:
         """Connection received: [Time]: Peer [peer_ID 1] is connected from Peer [peer_ID 2]."""
         self._write_entry(f"Peer {self.peer_id} is connected from Peer {source_peer_id}.")
 
- # TODO [Phase 2]: Implement unchoke, choke, have, interested, piece downloaded logs
+    def log_change_preferred_neighbors(self, preferred_ids: Iterable[int]) -> None:
+        """Preferred neighbors change: [Time]: Peer [peer_ID] has the preferred neighbors [preferred neighbor ID list]."""
+        pref_str = ", ".join(str(pid) for pid in preferred_ids)
+        self._write_entry(f"Peer {self.peer_id} has the preferred neighbors {pref_str}.")
+
+    def close(self) -> None:
+        """Flushes and closes the underlying log file and any mirror file handle."""
+        with self._lock:
+            try:
+                self._file.flush()
+                self._file.close()
+            except Exception:
+                pass
+            if self._mirror_handle:
+                try:
+                    self._mirror_handle.flush()
+                    self._mirror_handle.close()
+                except Exception:
+                    pass
+
+    # TODO [Phase 2]: Implement optimistic unchoke, unchoke, choke, have, interested, piece downloaded logs

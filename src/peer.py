@@ -9,16 +9,17 @@ Provides:
 import asyncio
 from datetime import datetime
 from pathlib import Path
+import random
 from typing import Dict, List, Optional, Set, Union
 
 try:
     from .config import CommonConfig, PeerInfo
     from .logger import PeerLogger
-    from .protocol import make_handshake, parse_handshake
+    from .protocol import make_choke, make_handshake, make_unchoke, parse_handshake
 except ImportError:
     from config import CommonConfig, PeerInfo
     from logger import PeerLogger
-    from protocol import make_handshake, parse_handshake
+    from protocol import make_choke, make_handshake, make_unchoke, parse_handshake
 
 
 class PeerProcess:
@@ -71,6 +72,7 @@ class PeerProcess:
 
         # Connection and socket state
         self.connected_peers: Set[int] = set()
+        self.peer_outboxes: Dict[int, asyncio.Queue] = {}
         self.peer_writers: Dict[int, asyncio.StreamWriter] = {}
         self.peer_readers: Dict[int, asyncio.StreamReader] = {}
 
@@ -136,6 +138,33 @@ class PeerProcess:
         # Wait until termination condition triggers
         await self.stop_event.wait()
         await self._shutdown()
+
+    async def _send_msg(self, peer_id: int, message: bytes) -> None:
+        """Enqueues a message into the peer's dedicated outbox."""
+        if peer_id in self.peer_outboxes:
+            await self.peer_outboxes[peer_id].put(message)
+
+    async def _peer_writer_loop(
+        self, peer_id: int, writer: asyncio.StreamWriter, outbox: asyncio.Queue
+    ) -> None:
+        """Dedicated writer task for a single peer connection."""
+        try:
+            while True:
+                msg = await outbox.get()
+                if msg is None:
+                    outbox.task_done()
+                    break
+                writer.write(msg)
+                await writer.drain()
+                outbox.task_done()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
 
     async def _connect_to_prior_peer(self, target: PeerInfo) -> None:
         """Retries connecting to a prior peer until successful or terminated."""
@@ -223,9 +252,48 @@ class PeerProcess:
             if self.stop_event.is_set():
                 break
 
-            # TODO: Calculate download rates over the previous interval
-            # TODO: Select top k preferred neighbors among interested peers
-            # TODO: Send choke/unchoke messages accordingly
+            candidates = [p for p in self.connected_peers if self.peer_interested.get(p, False)]
+            if not candidates:
+                new_preferred = []
+            else:
+                if len(self.my_pieces) == self.common_cfg.num_pieces:
+                    # Random selection among interested peers if file is complete
+                    k = min(self.common_cfg.num_preferred_neighbors, len(candidates))
+                    new_preferred = random.sample(candidates, k)
+                else:
+                    # Highest download rate, breaking ties randomly
+                    random.shuffle(candidates)
+                    candidates.sort(
+                        key=lambda p: self.downloaded_bytes_in_interval.get(p, 0),
+                        reverse=True,
+                    )
+                    new_preferred = candidates[: self.common_cfg.num_preferred_neighbors]
+
+            # Reset rate measurements for next interval
+            self.downloaded_bytes_in_interval.clear()
+
+            # Log preferred neighbors change
+            if new_preferred:
+                self.logger.log_change_preferred_neighbors(new_preferred)
+
+            self.current_preferred.clear()
+            self.current_preferred.extend(new_preferred)
+
+            # Determine who should be unchoked
+            unchoked_set = set(new_preferred)
+            if self.current_optimistic is not None and self.current_optimistic in self.connected_peers:
+                unchoked_set.add(self.current_optimistic)
+
+            # Send unchoke / choke messages
+            for p in list(self.connected_peers):
+                if p in unchoked_set:
+                    if self.am_choking.get(p, True):
+                        self.am_choking[p] = False
+                        await self._send_msg(p, make_unchoke())
+                else:
+                    if not self.am_choking.get(p, True):
+                        self.am_choking[p] = True
+                        await self._send_msg(p, make_choke())
 
     async def _optimistic_unchoking_loop(self) -> None:
         """Periodically selects 1 choked but interested neighbor every OptimisticUnchokingInterval."""
@@ -262,6 +330,9 @@ class PeerProcess:
         if self.server:
             self.server.close()
             await self.server.wait_closed()
+
+        for outbox in self.peer_outboxes.values():
+            await outbox.put(None)
 
         for writer in list(self.peer_writers.values()):
             try:
