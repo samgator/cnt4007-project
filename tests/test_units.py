@@ -1,4 +1,4 @@
-"""Comprehensive unit tests for configuration, wire protocol, and file management."""
+"""Unit tests for configuration, wire protocol, and file management."""
 
 import io
 import math
