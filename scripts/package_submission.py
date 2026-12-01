@@ -18,8 +18,6 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 INCLUDE_ITEMS = [
     "Common.cfg",
     "PeerInfo.cfg",
-    "peerProcess",
-    "peerProcess.bat",
     "peerProcess.py",
     "README.md",
     ".gitignore",

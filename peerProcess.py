@@ -3,7 +3,7 @@
 
 Usage:
     python3 peerProcess.py [peerID]
-    ./peerProcess [peerID]
+    python peerProcess.py [peerID]
 """
 
 import argparse
