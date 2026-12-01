@@ -1,25 +1,78 @@
-"""Core BitTorrent-like Peer engine implementing asynchronous networking.
+"""Core BitTorrent-like Peer engine implementing networking, choking, and file transfer.
 
-Provides:
-- Asynchronous TCP listening server for subsequent peers in topology.
-- Concurrent client connection initiation tasks for prior peers.
-- Connection state tracking and graceful process shutdown.
+Features:
+- Asyncio event loop with multi-connection management.
+- Concurrent client connection initiation to all peers appearing before it in PeerInfo.cfg.
+- Server listener for incoming connections from peers appearing after it.
+- Full 32-byte handshake exchange and bitfield synchronization.
+- Periodic preferred neighbors selection with random tie-breaking.
+- Periodic optimistic unchoking among choked, interested peers.
+- Sequential lockstep piece requesting (no pipelining) with race-condition handling.
+- Graceful network-wide completion detection and process termination.
 """
 
 import asyncio
-from datetime import datetime
 from pathlib import Path
 import random
+import struct
 from typing import Dict, List, Optional, Set, Union
 
 try:
     from .config import CommonConfig, PeerInfo
+    from .file_manager import FileManager
     from .logger import PeerLogger
-    from .protocol import make_choke, make_handshake, make_unchoke, parse_handshake
+    from .protocol import (
+        HANDSHAKE_HEADER,
+        MSG_BITFIELD,
+        MSG_CHOKE,
+        MSG_HAVE,
+        MSG_INTERESTED,
+        MSG_NOT_INTERESTED,
+        MSG_PIECE,
+        MSG_REQUEST,
+        MSG_UNCHOKE,
+        encode_message,
+        make_bitfield,
+        make_bitfield_msg,
+        make_choke,
+        make_handshake,
+        make_have,
+        make_interested,
+        make_not_interested,
+        make_piece,
+        make_request,
+        make_unchoke,
+        parse_bitfield,
+        parse_handshake,
+    )
 except ImportError:
     from config import CommonConfig, PeerInfo
+    from file_manager import FileManager
     from logger import PeerLogger
-    from protocol import make_choke, make_handshake, make_unchoke, parse_handshake
+    from protocol import (
+        HANDSHAKE_HEADER,
+        MSG_BITFIELD,
+        MSG_CHOKE,
+        MSG_HAVE,
+        MSG_INTERESTED,
+        MSG_NOT_INTERESTED,
+        MSG_PIECE,
+        MSG_REQUEST,
+        MSG_UNCHOKE,
+        encode_message,
+        make_bitfield,
+        make_bitfield_msg,
+        make_choke,
+        make_handshake,
+        make_have,
+        make_interested,
+        make_not_interested,
+        make_piece,
+        make_request,
+        make_unchoke,
+        parse_bitfield,
+        parse_handshake,
+    )
 
 
 class PeerProcess:
@@ -57,24 +110,11 @@ class PeerProcess:
         self.subsequent_peers = self.peer_info_list[self.my_index + 1 :]
         self.all_peer_ids: Set[int] = {p.peer_id for p in self.peer_info_list}
 
-        # Initialize logging
+        # Initialize logging and storage
         target_log_dir = log_dir if log_dir is not None else self.base_dir
         self.logger = PeerLogger(self.peer_id, log_dir=target_log_dir, verbose=self.verbose)
-        if not hasattr(self.logger, "_write_entry"):
-            def _fallback_write(msg: str, *args, **kwargs):
-                entry = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}: {msg}\n"
-                with self.logger._lock:
-                    self.logger._file.write(entry)
-                    self.logger._file.flush()
-                if self.logger.to_stdout:
-                    print(f"[{self.peer_id}] {entry.strip()}", flush=True)
-            self.logger._write_entry = _fallback_write
-
-        # Connection and socket state
-        self.connected_peers: Set[int] = set()
-        self.peer_outboxes: Dict[int, asyncio.Queue] = {}
-        self.peer_writers: Dict[int, asyncio.StreamWriter] = {}
-        self.peer_readers: Dict[int, asyncio.StreamReader] = {}
+        self.file_manager = FileManager(self.peer_id, self.common_cfg, base_dir=self.base_dir)
+        self.file_manager.initialize_storage(self.my_info.has_file)
 
         # Local pieces state
         if self.my_info.has_file:
@@ -82,10 +122,14 @@ class PeerProcess:
         else:
             self.my_pieces: Set[int] = set()
 
-        # Neighbor pieces state
+        # Connected neighbor states
+        self.connected_peers: Set[int] = set()
+        self.peer_outboxes: Dict[int, asyncio.Queue] = {}
+        self.peer_writers: Dict[int, asyncio.StreamWriter] = {}
         self.peer_pieces: Dict[int, Set[int]] = {}
         for p in self.peer_info_list:
             if p.peer_id != self.peer_id:
+                # Pre-initialize seeder peers as having full pieces if configured
                 self.peer_pieces[p.peer_id] = (
                     set(range(self.common_cfg.num_pieces)) if p.has_file else set()
                 )
@@ -112,7 +156,7 @@ class PeerProcess:
         self.is_terminating = False
 
     async def start(self) -> None:
-        """Starts listening server and connects to prior peers."""
+        """Starts listening server, connects to prior peers, and runs timers."""
         # 1. Start listening server
         listen_host = "0.0.0.0"
         self.server = await asyncio.start_server(
@@ -132,7 +176,7 @@ class PeerProcess:
         self.background_tasks.append(asyncio.create_task(self._unchoking_interval_loop()))
         self.background_tasks.append(asyncio.create_task(self._optimistic_unchoking_loop()))
 
-        # Check termination condition
+        # Check initial termination condition in case single peer or test config
         self._check_network_termination()
 
         # Wait until termination condition triggers
@@ -189,9 +233,14 @@ class PeerProcess:
                 # Log connection initiated
                 self.logger.log_connection_made(target.peer_id)
 
-                self.connected_peers.add(target.peer_id)
-                self.peer_readers[target.peer_id] = reader
-                self.peer_writers[target.peer_id] = writer
+                # Send bitfield if local peer has any pieces
+                if self.my_pieces:
+                    bf_bytes = make_bitfield(self.my_pieces, self.common_cfg.num_pieces)
+                    writer.write(encode_message(MSG_BITFIELD, bf_bytes))
+                    await writer.drain()
+
+                # Run reader and writer
+                await self._run_peer_session(target.peer_id, reader, writer)
                 break
             except (ConnectionRefusedError, OSError, asyncio.IncompleteReadError):
                 if self.stop_event.is_set():
@@ -219,16 +268,185 @@ class PeerProcess:
             # Log connection received
             self.logger.log_connection_received(remote_id)
 
-            self.connected_peers.add(remote_id)
-            self.peer_readers[remote_id] = reader
-            self.peer_writers[remote_id] = writer
+            # Send bitfield if local peer has pieces
+            if self.my_pieces:
+                bf_bytes = make_bitfield(self.my_pieces, self.common_cfg.num_pieces)
+                writer.write(encode_message(MSG_BITFIELD, bf_bytes))
+                await writer.drain()
+
+            # Run peer session
+            await self._run_peer_session(remote_id, reader, writer)
         except Exception as e:
             print(f"[{self.peer_id}] Incoming connection exception: {type(e)} {e}", flush=True)
+            import traceback
+            traceback.print_exc()
             try:
                 writer.close()
                 await writer.wait_closed()
             except Exception:
                 pass
+
+    async def _run_peer_session(
+        self, peer_id: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Manages the full lifecycle of a peer session."""
+        self.connected_peers.add(peer_id)
+        self.peer_writers[peer_id] = writer
+        self.am_choking[peer_id] = True
+        self.peer_choking_me[peer_id] = True
+        self.am_interested[peer_id] = False
+        self.peer_interested[peer_id] = False
+        self.neighbor_pending_piece[peer_id] = None
+        self.downloaded_bytes_in_interval[peer_id] = 0
+
+        outbox = asyncio.Queue()
+        self.peer_outboxes[peer_id] = outbox
+        writer_task = asyncio.create_task(self._peer_writer_loop(peer_id, writer, outbox))
+        self.background_tasks.append(writer_task)
+
+        try:
+            while not self.stop_event.is_set():
+                # Read 4-byte message length
+                length_bytes = await reader.readexactly(4)
+                length = struct.unpack(">I", length_bytes)[0]
+                if length == 0:
+                    continue
+
+                # Read length bytes (1-byte type + payload)
+                payload_with_type = await reader.readexactly(length)
+                msg_type = payload_with_type[0]
+                payload = payload_with_type[1:]
+
+                await self._process_message(peer_id, msg_type, payload)
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
+            pass
+        except Exception as e:
+            if not self.stop_event.is_set() and not self.is_terminating:
+                print(f"[{self.peer_id}] Session exception with {peer_id}: {type(e)} {e}", flush=True)
+                import traceback
+                traceback.print_exc()
+        finally:
+            # Clean up connection
+            self.connected_peers.discard(peer_id)
+            if self.neighbor_pending_piece.get(peer_id) is not None:
+                freed = self.neighbor_pending_piece[peer_id]
+                self.pending_pieces.discard(freed)
+                self.neighbor_pending_piece[peer_id] = None
+                # Release unblocked pieces to other active unchoked neighbors
+                for other_id in list(self.connected_peers):
+                    await self._try_send_request(other_id)
+
+            await outbox.put(None)
+            self.peer_outboxes.pop(peer_id, None)
+            self.peer_writers.pop(peer_id, None)
+
+    async def _process_message(self, peer_id: int, msg_type: int, payload: bytes) -> None:
+        """Processes a single incoming wire protocol message."""
+        if msg_type == MSG_CHOKE:
+            self.peer_choking_me[peer_id] = True
+            self.logger.log_choked_by(peer_id)
+            # Reset pending status for the piece requested from this neighbor
+            freed = self.neighbor_pending_piece.get(peer_id)
+            if freed is not None:
+                self.pending_pieces.discard(freed)
+                self.neighbor_pending_piece[peer_id] = None
+                # Try requesting freed pieces from other unchoking neighbors
+                for other_id in list(self.connected_peers):
+                    await self._try_send_request(other_id)
+
+        elif msg_type == MSG_UNCHOKE:
+            self.peer_choking_me[peer_id] = False
+            self.logger.log_unchoked_by(peer_id)
+            await self._try_send_request(peer_id)
+
+        elif msg_type == MSG_INTERESTED:
+            self.logger.log_receive_interested(peer_id)
+            self.peer_interested[peer_id] = True
+
+        elif msg_type == MSG_NOT_INTERESTED:
+            self.logger.log_receive_not_interested(peer_id)
+            self.peer_interested[peer_id] = False
+
+        elif msg_type == MSG_HAVE:
+            piece_idx = struct.unpack(">I", payload)[0]
+            self.logger.log_receive_have(peer_id, piece_idx)
+            if peer_id not in self.peer_pieces:
+                self.peer_pieces[peer_id] = set()
+            self.peer_pieces[peer_id].add(piece_idx)
+
+            # Update interest if needed
+            if piece_idx not in self.my_pieces and not self.am_interested.get(peer_id, False):
+                self.am_interested[peer_id] = True
+                await self._send_msg(peer_id, make_interested())
+
+            self._check_network_termination()
+            await self._try_send_request(peer_id)
+
+        elif msg_type == MSG_BITFIELD:
+            remote_pieces = parse_bitfield(payload, self.common_cfg.num_pieces)
+            self.peer_pieces[peer_id] = remote_pieces
+
+            # Determine initial interest strictly based on received bitfield
+            needed = remote_pieces - self.my_pieces
+            if needed:
+                self.am_interested[peer_id] = True
+                await self._send_msg(peer_id, make_interested())
+            else:
+                self.am_interested[peer_id] = False
+                await self._send_msg(peer_id, make_not_interested())
+
+            self._check_network_termination()
+
+        elif msg_type == MSG_REQUEST:
+            piece_idx = struct.unpack(">I", payload)[0]
+            # Respond with piece ONLY if unchoked and piece is possessed
+            if not self.am_choking.get(peer_id, True) and piece_idx in self.my_pieces:
+                data = self.file_manager.get_piece(piece_idx)
+                if data is not None:
+                    await self._send_msg(peer_id, make_piece(piece_idx, data))
+
+        elif msg_type == MSG_PIECE:
+            piece_idx = struct.unpack(">I", payload[:4])[0]
+            piece_data = payload[4:]
+
+            # Track download rate
+            self.downloaded_bytes_in_interval[peer_id] = (
+                self.downloaded_bytes_in_interval.get(peer_id, 0) + len(piece_data)
+            )
+
+            # Clear pending status for this connection
+            if self.neighbor_pending_piece.get(peer_id) == piece_idx:
+                self.neighbor_pending_piece[peer_id] = None
+            self.pending_pieces.discard(piece_idx)
+
+            # Store downloaded piece
+            is_new = self.file_manager.store_piece(piece_idx, piece_data)
+            if is_new:
+                self.my_pieces.add(piece_idx)
+                self.logger.log_downloaded_piece(peer_id, piece_idx, len(self.my_pieces))
+
+                # Broadcast 'have' to ALL connected neighbors
+                have_msg = make_have(piece_idx)
+                for other_id in list(self.connected_peers):
+                    await self._send_msg(other_id, have_msg)
+
+                # Check if download is complete
+                if len(self.my_pieces) == self.common_cfg.num_pieces:
+                    self.file_manager.assemble_and_save_file()
+                    self.logger.log_download_complete()
+
+                # Re-evaluate interest in all neighbors
+                for other_id in list(self.connected_peers):
+                    if self.am_interested.get(other_id, False):
+                        remaining_needed = self.peer_pieces.get(other_id, set()) - self.my_pieces
+                        if not remaining_needed:
+                            self.am_interested[other_id] = False
+                            await self._send_msg(other_id, make_not_interested())
+
+                self._check_network_termination()
+
+            # Sequential lockstep: immediately request the next piece
+            await self._try_send_request(peer_id)
 
     async def _try_send_request(self, neighbor_id: int) -> None:
         """Selects a piece randomly among pieces the neighbor has and requests it."""
@@ -242,8 +460,15 @@ class PeerProcess:
             # One piece requested at a time per peer (sequential lockstep, no pipelining)
             return
 
-        # TODO: Calculate candidate pieces (neighbor_has - my_pieces - pending_pieces)
-        # TODO: Send MSG_REQUEST for a randomly chosen piece
+        neighbor_has = self.peer_pieces.get(neighbor_id, set())
+        candidates = (neighbor_has - self.my_pieces) - self.pending_pieces
+        if not candidates:
+            return
+
+        chosen_piece = random.choice(list(candidates))
+        self.pending_pieces.add(chosen_piece)
+        self.neighbor_pending_piece[neighbor_id] = chosen_piece
+        await self._send_msg(neighbor_id, make_request(chosen_piece))
 
     async def _unchoking_interval_loop(self) -> None:
         """Periodically reselects preferred neighbors every UnchokingInterval seconds."""
@@ -337,7 +562,7 @@ class PeerProcess:
         if self.is_terminating or self.stop_event.is_set():
             return
 
-        # Check local completion
+        # Check self completion
         if len(self.my_pieces) != self.common_cfg.num_pieces:
             return
 
@@ -348,10 +573,19 @@ class PeerProcess:
             if len(self.peer_pieces.get(pid, set())) != self.common_cfg.num_pieces:
                 return
 
-        # TODO: Trigger graceful network shutdown once all peers have completed the file
+        # All peers in the network have completed the file
+        self.is_terminating = True
+        print(f"[{self.peer_id}] All peers complete. Scheduling graceful termination...", flush=True)
+        asyncio.create_task(self._trigger_shutdown_after_grace())
+
+    async def _trigger_shutdown_after_grace(self) -> None:
+        """Waits a grace period to ensure all in-flight messages and logs are flushed."""
+        # 2.0s grace period allows pending have broadcasts and final logs to complete
+        await asyncio.sleep(2.0)
+        self.stop_event.set()
 
     async def _shutdown(self) -> None:
-        """Gracefully closes server, sockets, and logger."""
+        """Gracefully closes server, sockets, flushes queues, and terminates logger."""
         print(f"[{self.peer_id}] Gracefully shutting down peer process...", flush=True)
 
         if self.server:
@@ -372,11 +606,5 @@ class PeerProcess:
             if not task.done():
                 task.cancel()
 
-        if hasattr(self.logger, "close"):
-            self.logger.close()
-        elif hasattr(self.logger, "_file"):
-            try:
-                self.logger._file.close()
-            except Exception:
-                pass
+        self.logger.close()
         print(f"[{self.peer_id}] Peer process cleanly terminated.", flush=True)
