@@ -125,6 +125,41 @@ class PeerLogger:
         """Optimistic unchoke change: [Time]: Peer [peer_ID] has the optimistically unchoked neighbor [optimistically unchoked neighbor ID]."""
         self._write_entry(f"Peer {self.peer_id} has the optimistically unchoked neighbor {opt_id}.")
 
+    def log_unchoked_by(self, peer_id: int) -> None:
+        """Unchoked by peer: [Time]: Peer [peer_ID 1] is unchoked by [peer_ID 2]."""
+        self._write_entry(f"Peer {self.peer_id} is unchoked by {peer_id}.")
+
+    def log_choked_by(self, peer_id: int) -> None:
+        """Choked by peer: [Time]: Peer [peer_ID 1] is choked by [peer_ID 2]."""
+        self._write_entry(f"Peer {self.peer_id} is choked by {peer_id}.")
+
+    def log_receive_have(self, sender_id: int, piece_index: int) -> None:
+        """Have received: [Time]: Peer [peer_ID 1] received the 'have' message from [peer_ID 2] for the piece [piece index]."""
+        self._write_entry(
+            f"Peer {self.peer_id} received the 'have' message from {sender_id} for the piece {piece_index}.",
+            print_to_stdout=self.verbose,
+        )
+
+    def log_receive_interested(self, sender_id: int) -> None:
+        """Interested received: [Time]: Peer [peer_ID 1] received the 'interested' message from [peer_ID 2]."""
+        self._write_entry(f"Peer {self.peer_id} received the 'interested' message from {sender_id}.")
+
+    def log_receive_not_interested(self, sender_id: int) -> None:
+        """Not interested received: [Time]: Peer [peer_ID 1] received the 'not interested' message from [peer_ID 2]."""
+        self._write_entry(f"Peer {self.peer_id} received the 'not interested' message from {sender_id}.")
+
+    def log_downloaded_piece(self, sender_id: int, piece_index: int, current_num_pieces: int) -> None:
+        """Piece downloaded: [Time]: Peer [peer_ID 1] has downloaded the piece [piece index] from [peer_ID 2]. Now the number of pieces it has is [number of pieces]."""
+        msg = (
+            f"Peer {self.peer_id} has downloaded the piece {piece_index} from {sender_id}. "
+            f"Now the number of pieces it has is {current_num_pieces}."
+        )
+        self._write_entry(msg, print_to_stdout=self.verbose)
+
+    def log_download_complete(self) -> None:
+        """Download complete: [Time]: Peer [peer_ID] has downloaded the complete file."""
+        self._write_entry(f"Peer {self.peer_id} has downloaded the complete file.", print_to_stdout=True)
+
     def close(self) -> None:
         """Flushes and closes the underlying log file and any mirror file handle."""
         with self._lock:
@@ -140,4 +175,31 @@ class PeerLogger:
                 except Exception:
                     pass
 
-    # TODO [Phase 2]: Implement optimistic unchoke, unchoke, choke, have, interested, piece downloaded logs
+
+def validate_log_file(filepath: Union[str, Path]) -> Dict[str, Any]:
+    """Validates a peer log file against all 11 required format specifications."""
+    path = Path(filepath)
+    if not path.exists():
+        return {"exists": False, "error": f"File not found: {path}"}
+
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    lines = content.splitlines()
+    matches: Dict[str, bool] = {}
+    missing_events: List[str] = []
+
+    for pattern, desc in REQUIRED_LOG_PATTERNS:
+        found = bool(re.search(pattern, content))
+        matches[desc] = found
+        if not found:
+            missing_events.append(desc)
+
+    return {
+        "exists": True,
+        "path": str(path),
+        "total_lines": len(lines),
+        "matches": matches,
+        "missing_events": missing_events,
+        "all_passed": len(missing_events) == 0,
+    }
