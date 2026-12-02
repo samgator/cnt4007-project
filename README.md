@@ -43,7 +43,7 @@ A BitTorrent-like peer-to-peer (P2P) file sharing protocol implementation in Pyt
 ## Getting Started
 
 ### Prerequisites
-- Python 3.8 or higher (uses standard library modules: `asyncio`, `struct`, `socket`, `pathlib`).
+- Python 3.14 (tested on Python 3.14 across macOS and Windows; uses standard library modules: `asyncio`, `struct`, `socket`, `pathlib`).
 
 ## How to Run the Program
 
